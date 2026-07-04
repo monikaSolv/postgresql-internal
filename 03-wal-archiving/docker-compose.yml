@@ -1,0 +1,222 @@
+# =============================================================================
+# WAL ARCHIVING WITH STREAMING REPLICATION — docker-compose.yml
+# =============================================================================
+# WHAT IS WAL ARCHIVING?
+#   WAL archiving means PostgreSQL copies completed WAL segment files to a
+#   separate storage location (the "archive") via archive_command.
+#
+#   A WAL segment = a 16MB file (by default) containing sequential WAL records.
+#   When a segment is full (or archive_timeout fires), PostgreSQL runs
+#   archive_command to copy it to the archive directory.
+#
+#   In this demo the archive is a shared Docker volume (/archive).
+#   In production: S3 bucket, NFS share, or dedicated backup storage.
+#
+# WHY ARCHIVE WAL?
+#   Two reasons:
+#
+#   1. PITR (Point-In-Time Recovery):
+#      Base backup + archived WAL lets you restore to ANY point in time.
+#      Example: "restore to 14:32:07 before the accidental DELETE ran."
+#      See scripts/03-pitr-demo.sh for a live demonstration.
+#
+#   2. Standby catch-up WITHOUT a replication slot:
+#      When a standby falls behind, it needs WAL segments to catch up.
+#      Without a slot and without archiving, PostgreSQL may recycle those
+#      segments → standby is stuck and needs a full re-sync (pg_basebackup).
+#      With archiving, the standby can use restore_command to fetch old
+#      segments from the archive instead of streaming them.
+#
+# SLOT VS ARCHIVE — THE KEY TRADEOFF:
+#   Replication slot:  PostgreSQL keeps WAL on the primary's pg_wal directory
+#                      until the standby confirms it consumed those segments.
+#                      PRO: standby always gets what it needs.
+#                      CON: if standby is down for hours/days, pg_wal grows
+#                           without bound → primary runs out of disk → crash.
+#
+#   WAL archive:       PostgreSQL recycles WAL segments normally (pg_wal stays
+#                      small). Old segments are already in the archive.
+#                      restore_command on standby fetches them from archive.
+#                      PRO: primary pg_wal stays bounded.
+#                      CON: archive storage must be reliable and durable.
+#
+#   THIS DEMO intentionally uses NO replication slot (wal_keep_size=0MB) and
+#   relies on the archive for catch-up. This is the production-safe pattern
+#   when you cannot tolerate unbounded pg_wal growth.
+#
+# ARCHITECTURE:
+#   pg-primary-arch  (port 5436)
+#     - archive_mode=on → archives completed WAL segments to /archive
+#     - archive_timeout=60 → forces a segment switch every 60s (RPO control)
+#     - wal_keep_size=0MB → do NOT keep extra WAL on primary disk
+#     - NO replication slot → rely on archive for catch-up
+#     - streams WAL to pg-standby-arch in real time
+#
+#   pg-standby-arch  (port 5437)
+#     - receives WAL via streaming (fast path, sub-second lag)
+#     - restore_command = 'cp /archive/%f %p'
+#       → fallback: if streaming can't supply a needed WAL segment
+#         (e.g. standby was down and primary recycled it), standby fetches
+#         it from /archive instead. Without this, the standby would error.
+#
+#   /archive volume  (shared between both containers)
+#     - WAL segments land here via archive_command
+#     - standby reads from here via restore_command
+#     - pg-pitr (PITR demo) also reads from here during recovery
+#
+# PORTS:
+#   pg-primary-arch → localhost:5436
+#   pg-standby-arch → localhost:5437
+#   pg-pitr         → localhost:5438  (only during PITR demo, not in compose)
+#
+#   NOTE: ports 5432/5433 used by 01-streaming-replication
+#         ports 5434/5435 used by 02-logical-replication
+#         All three demos can run simultaneously without port conflicts.
+#
+# HOW TO RUN:
+#   docker-compose up -d
+#   docker-compose logs -f pg-standby-arch   # watch pg_basebackup progress
+#   # wait ~15 seconds for standby to finish
+#   bash test.sh
+#
+# OPTIONAL PITR DEMO:
+#   bash scripts/02-take-base-backup.sh      # take base backup
+#   bash scripts/03-pitr-demo.sh             # run PITR recovery demo
+#
+# HOW TO STOP AND CLEAN UP:
+#   docker-compose down -v    (-v removes volumes — full clean slate)
+#
+# See README.md for full documentation and VM equivalent setup.
+# =============================================================================
+
+services:
+
+  pg-primary-arch:
+    image: postgres:15-alpine
+    container_name: pg-primary-arch
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: appdb
+      PGDATA: /var/lib/postgresql/data
+    volumes:
+      - primary_data:/var/lib/postgresql/data
+      # init script creates replication user + test table (runs once on first start)
+      - ./scripts/01-primary-init.sh:/docker-entrypoint-initdb.d/01-init.sh
+      # shared archive volume — WAL segments are written here by archive_command
+      - wal_archive:/archive
+      # custom entrypoint: chowns /archive to postgres before handing off to
+      # the official docker-entrypoint.sh. Docker creates named volumes as
+      # root:root — without this, archive_command (cp) fails with Permission denied.
+      - ./scripts/primary-entrypoint.sh:/primary-entrypoint.sh
+    entrypoint: ["bash", "/primary-entrypoint.sh"]
+    command: >
+      postgres
+      -c wal_level=replica
+      -c max_wal_senders=5
+      -c archive_mode=on
+      -c archive_command='cp %p /archive/%f'
+      -c archive_timeout=60
+      -c wal_keep_size=0
+      -c hot_standby=on
+      -c log_replication_commands=on
+    #
+    # wal_level=replica
+    #   Minimum WAL detail required for streaming replication.
+    #   Writes enough info for a standby to replay changes.
+    #
+    # max_wal_senders=5
+    #   Max simultaneous replication connections. One per connected standby.
+    #
+    # archive_mode=on
+    #   Enables WAL archiving. PostgreSQL will call archive_command for each
+    #   completed WAL segment. Without this, archiving is silent/disabled.
+    #   archive_mode=always also archives on standbys (for cascading setups).
+    #   We use 'on' here — archive only from primary.
+    #
+    # archive_command='cp %p /archive/%f'
+    #   The shell command PostgreSQL executes to archive each WAL segment.
+    #   %p = full path to the WAL segment file on the primary's disk
+    #        e.g. /var/lib/postgresql/data/pg_wal/000000010000000000000001
+    #   %f = just the filename (basename of %p)
+    #        e.g. 000000010000000000000001
+    #   PostgreSQL calls this command with %p and %f substituted.
+    #   MUST exit 0 on success. Exit non-zero = PostgreSQL retries indefinitely.
+    #   In production: 'aws s3 cp %p s3://my-bucket/wal/%f' or similar.
+    #
+    # archive_timeout=60
+    #   Forces a WAL segment switch every 60 seconds, even if the segment isn't
+    #   full (i.e. < 16MB of WAL written). The partial segment is then archived.
+    #   WHY IT MATTERS: without this, a low-traffic database might not fill a
+    #   segment for hours. archive_timeout controls your RPO (Recovery Point
+    #   Objective) — worst-case data loss window if primary fails.
+    #   archive_timeout=60 → at most 60 seconds of data loss in a crash.
+    #   For stricter RPO: set to 10 or 30. Zero means no forced switches.
+    #   In this demo we use 60 to make the PITR test feasible in human time.
+    #
+    # wal_keep_size=0
+    #   Keep NO extra WAL segment files on the primary's pg_wal directory
+    #   beyond what is immediately needed for checkpoint recovery.
+    #   WHY: we're relying on the /archive volume for standby catch-up,
+    #   not on WAL retained in pg_wal. This keeps pg_wal bounded in size.
+    #   Contrast with 01-streaming-replication which sets wal_keep_size=128MB
+    #   as a safety buffer (but uses no archive there).
+    #   In production with archiving: set wal_keep_size=0 (default) and rely
+    #   on the archive. Or keep a small buffer (e.g. 64MB) as extra protection.
+    #
+    # hot_standby=on
+    #   Allow standby to serve read-only queries while in recovery mode.
+    #
+    # log_replication_commands=on
+    #   Log replication-related commands. Helps debugging.
+    ports:
+      - "5436:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d appdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - pg-archive-net
+
+  pg-standby-arch:
+    image: postgres:15-alpine
+    container_name: pg-standby-arch
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      # Passed to standby-entrypoint.sh so it knows where to find the primary
+      PRIMARY_HOST: pg-primary-arch     # Docker service name → resolves to primary's container IP
+      PRIMARY_PORT: 5432
+      REPLICATION_USER: replicator
+      REPLICATION_PASSWORD: replicator_pass
+      POSTGRES_PASSWORD: postgres       # required by postgres image even with custom entrypoint
+    volumes:
+      - standby_data:/var/lib/postgresql/data
+      - ./scripts/standby-entrypoint.sh:/standby-entrypoint.sh
+      # shared archive volume — standby reads from here via restore_command
+      # restore_command is written into postgresql.auto.conf by standby-entrypoint.sh
+      - wal_archive:/archive
+    entrypoint: ["bash", "/standby-entrypoint.sh"]
+    # Custom entrypoint — see standby-entrypoint.sh for full explanation.
+    # Short version: pg_basebackup from primary → append restore_command → start postgres.
+    depends_on:
+      pg-primary-arch:
+        condition: service_healthy
+    ports:
+      - "5437:5432"
+    networks:
+      - pg-archive-net
+
+volumes:
+  primary_data:   # persists primary's PGDATA across restarts
+  standby_data:   # persists standby's PGDATA — reconnects and catches up on restart
+  wal_archive:    # shared WAL archive — primary writes, standby reads (restore_command)
+  pitr_backup:    # base backup for PITR demo (02-take-base-backup.sh writes here)
+
+networks:
+  pg-archive-net:
+    # Named network so scripts can reference it by name.
+    # docker run --network pg-archive-net lets ad-hoc containers (pg-pitr, pg_basebackup)
+    # reach pg-primary-arch by hostname.
+    driver: bridge
